@@ -5,6 +5,7 @@
 //   CRM_SOURCE_ID (для KeyCRM) числовий id джерела замовлення
 //   CRM_URL       (для salesdrive / custom) адреса, куди надсилати заявку
 // Необов'язково, дубль повідомлення в Telegram: BOT_TOKEN, CHAT_ID
+// Блокування спаму (через кому): BLOCK_IPS — IP-адреси, BLOCK_PHONES — телефони, BLOCK_NAMES — імена
 const clean = (v, n = 200) => String(v || '').replace(/<[^>]*>/g, '').trim().slice(0, n);
 const json = (ok, code = 200) => ({ statusCode: code, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ok }) });
 
@@ -36,10 +37,19 @@ async function sendCrm(l) {
   } catch (e) { console.error('CRM FETCH ERROR', e.message); return false; }
 }
 
+const list = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean);
+const digits = (v) => String(v || '').replace(/\D/g, '').slice(-9);
+function isBlocked(l) {
+  if (list(process.env.BLOCK_IPS).includes(l.ip)) return 'ip';
+  if (list(process.env.BLOCK_PHONES).map(digits).includes(digits(l.phone))) return 'phone';
+  if (list(process.env.BLOCK_NAMES).map((x) => x.toLowerCase()).includes(l.name.toLowerCase())) return 'name';
+  return '';
+}
+
 async function sendTelegram(l) {
   if (!process.env.BOT_TOKEN || !process.env.CHAT_ID) return null;
   const text = `🆕 Нова заявка\nТовар: ${l.product}\nЦіна: ${l.price} грн\nІм'я: ${l.name}\nТелефон: ${l.phone}` +
-    (l.design ? `\nДеталі: ${l.design}` : '') + `\nДжерело: ${l.source}` + (l.utm ? `\nUTM: ${l.utm}` : '');
+    (l.design ? `\nДеталі: ${l.design}` : '') + `\nДжерело: ${l.source}` + (l.utm ? `\nUTM: ${l.utm}` : '') + (l.ip ? `\nIP: ${l.ip}` : '');
   try {
     const r = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chat_id: process.env.CHAT_ID, text }) });
@@ -50,13 +60,17 @@ async function sendTelegram(l) {
 }
 
 exports.handler = async (event) => {
+  const h = event.headers || {};
+  const ip = clean(h['x-nf-client-connection-ip'] || String(h['x-forwarded-for'] || '').split(',')[0], 60);
   if (event.httpMethod !== 'POST') return json(false, 405);
   let d = {};
   try { d = JSON.parse(event.body || '{}'); } catch (e) { return json(false, 400); }
   if (d.website) return json(false); // антиспам-поле
   const l = { name: clean(d.name), phone: clean(d.phone, 30), design: clean(d.design), source: clean(d.source),
-    utm: clean(d.utm, 300), product: clean(d.product) || 'Товар', price: Number(d.price) || 0 };
+    utm: clean(d.utm, 300), product: clean(d.product) || 'Товар', price: Number(d.price) || 0, ip };
   if (l.name.length < 2 || l.phone.replace(/\D/g, '').length < 10) return json(false, 400);
+  const why = isBlocked(l);
+  if (why) { console.log('BLOCKED by ' + why, l.ip, l.phone); return json(true); } // мовчки ігноруємо
   const [crm, tg] = await Promise.all([sendCrm(l), sendTelegram(l)]);
   if (crm === null && tg === null) { console.error('NOTHING CONFIGURED: set CRM_TYPE + CRM_API_KEY'); return json(false, 500); }
   return json(crm === true || tg === true);
